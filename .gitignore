@@ -4,8 +4,9 @@ __pycache__/
 .venv/
 venv/
 
-# Configuración local (nunca al repositorio)
+# Configuración local y claves (nunca al repositorio)
 .env
+*.pem
 
 # Volcados de código para revisión
 proyecto_completo.txt

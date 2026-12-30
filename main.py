@@ -9,7 +9,7 @@ import re
 import threading
 import time
 
-from oauth import get_netsuite_token, vencimiento_refresh_token
+from oauth import ErrorAutenticacion, METODO, get_netsuite_token, vencimiento_credencial
 from netsuite import create_lead, ghl_contact_exists, CUSTOMER_URL
 from mapper import build_netsuite_lead
 import registro_eventos
@@ -34,9 +34,19 @@ MODO_SIMULACION = os.getenv("MODO_SIMULACION", "false").strip().lower() in (
 # exige nada.
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
 
-# Días antes del vencimiento del refresh token de NetSuite a partir de los
-# cuales se avisa (log, registro de eventos y pestaña En vivo).
-AVISO_TOKEN_DIAS = int(os.getenv("AVISO_TOKEN_DIAS", "5"))
+# Qué credencial de NetSuite se controla y cómo se renueva, según el método
+# de acceso (NETSUITE_AUTH, ver oauth.py).
+if METODO == "m2m":
+    CREDENCIAL = "El certificado de NetSuite"
+    COMO_RENOVAR = (
+        "Generar uno nuevo, subirlo a NetSuite y actualizar en Coolify NETSUITE_CERT_ID, "
+        "NETSUITE_PRIVATE_KEY y NETSUITE_CERT_VENCE con Redeploy."
+    )
+    AVISO_TOKEN_DIAS = int(os.getenv("AVISO_CERT_DIAS", "60"))
+else:
+    CREDENCIAL = "El refresh token de NetSuite"
+    COMO_RENOVAR = "Renovarlo y cargarlo en Coolify (NETSUITE_REFRESH_TOKEN) con Redeploy."
+    AVISO_TOKEN_DIAS = int(os.getenv("AVISO_TOKEN_DIAS", "5"))
 # Cada cuánto se controla el vencimiento aunque no lleguen citas.
 CONTROL_TOKEN_HORAS = 6
 
@@ -44,18 +54,19 @@ ZONA_AR = timezone(timedelta(hours=-3))
 
 print(
     f"Arranque: MODO_SIMULACION={MODO_SIMULACION} | "
+    f"NETSUITE_AUTH={METODO} | "
     f"WEBHOOK_SECRET={'configurado' if WEBHOOK_SECRET else 'vacío (no se exige)'} | "
     f"REGISTRO_EVENTOS={registro_eventos.descripcion()}"
 )
 
 
 # =========================
-# Vencimiento del refresh token de NetSuite
+# Vencimiento de la credencial de NetSuite
 # =========================
 def estado_token():
-    vence = vencimiento_refresh_token()
+    vence = vencimiento_credencial()
     if vence is None:
-        return {"vence_en": None, "dias_restantes": None, "estado": "desconocido"}
+        return {"vence_en": None, "dias_restantes": None, "estado": "desconocido", "metodo": METODO}
     restante = vence - time.time()
     dias = restante / 86400
     if restante <= 0:
@@ -69,30 +80,32 @@ def estado_token():
         "dias_restantes": round(dias, 1),
         "estado": estado,
         "aviso_desde_dias": AVISO_TOKEN_DIAS,
+        "metodo": METODO,
     }
 
 
 def controlar_token():
     est = estado_token()
     if est["estado"] == "desconocido":
-        print("⚠️ No se pudo leer el vencimiento del refresh token de NetSuite")
+        print(f"⚠️ {CREDENCIAL}: no se pudo leer el vencimiento")
     elif est["estado"] == "ok":
-        print(f"🔑 Refresh token de NetSuite: vence el {est['vence_en'][:16]} (faltan {est['dias_restantes']} días)")
+        print(f"🔑 {CREDENCIAL} vence el {est['vence_en'][:16]} (faltan {est['dias_restantes']} días)")
     else:
         texto = (
-            f"El refresh token de NetSuite VENCIÓ el {est['vence_en'][:16]}"
+            f"{CREDENCIAL} VENCIÓ el {est['vence_en'][:16]}"
             if est["estado"] == "vencido"
-            else f"El refresh token de NetSuite vence el {est['vence_en'][:16]} (faltan {est['dias_restantes']} días)"
+            else f"{CREDENCIAL} vence el {est['vence_en'][:16]} (faltan {est['dias_restantes']} días)"
         )
-        print(f"⚠️ {texto}. Renovarlo y cargarlo en Coolify (NETSUITE_REFRESH_TOKEN) con Redeploy.")
+        print(f"⚠️ {texto}. {COMO_RENOVAR}")
         registro_eventos.registrar(
             etapa="sistema",
             origen="servicio",
             resultado="aviso",
             referencia_id="netsuite_refresh_token",
-            detalle=f"{texto}. Renovarlo y cargarlo en Coolify (NETSUITE_REFRESH_TOKEN) con Redeploy.",
+            detalle=f"{texto}. {COMO_RENOVAR}",
             respuesta=est,
         )
+    # La clave no cambia de nombre: es la que lee la tarjeta de En vivo.
     registro_eventos.guardar_estado("netsuite_refresh_token", est)
     return est
 
@@ -118,7 +131,7 @@ def health():
 
 
 # =========================
-# Estado del refresh token de NetSuite
+# Estado de la credencial de NetSuite
 # =========================
 @app.get("/token-status")
 def token_status():
@@ -127,11 +140,14 @@ def token_status():
 
 def _detalle_excepcion(e):
     texto = str(e)
-    if "oauth2/v2/token" in texto:
-        return (
-            "NetSuite rechazó el refresh token (vencido o inválido). Renovarlo y cargarlo "
-            f"en Coolify (NETSUITE_REFRESH_TOKEN) con Redeploy. Detalle: {texto}"
-        )
+    if isinstance(e, ErrorAutenticacion):
+        if METODO == "m2m":
+            return (
+                "NetSuite rechazó el certificado. Revisar en NetSuite que la integración esté "
+                "habilitada y el certificado vigente, y en Coolify NETSUITE_CERT_ID y "
+                f"NETSUITE_PRIVATE_KEY. Detalle: {texto}"
+            )
+        return f"NetSuite rechazó el refresh token (vencido o inválido). {COMO_RENOVAR} Detalle: {texto}"
     return texto
 
 
